@@ -4,9 +4,10 @@
 # only and never prints a value.
 set -euo pipefail
 
-# Scope `all` (the default) gates a release; `no-windows` gates one shipped
-# with WINDOWS_UNSIGNED=true; `apple` gates the macOS-only signing test, which
-# needs no Windows or updater signing.
+# This repo's release.yml signs only Windows, so it gates with `windows`. The
+# private build workflow that signs the macOS app and the updater manifest
+# runs this same script from its checkout of this repo: `no-windows` for a
+# release, `apple` for its macOS-only signing test. `all` is every input.
 scope="${1:-all}"
 
 # NOTE: names come from docs/signing-setup.md. release.yml must map each one into
@@ -35,8 +36,9 @@ updater=(
 case "$scope" in
   all) required=("${apple[@]}" "${azure[@]}" "${updater[@]}") ;;
   no-windows) required=("${apple[@]}" "${updater[@]}") ;;
+  windows) required=("${azure[@]}") ;;
   apple) required=("${apple[@]}") ;;
-  *) echo "unknown scope \"$scope\" (want all, no-windows or apple)" >&2; exit 2 ;;
+  *) echo "unknown scope \"$scope\" (want all, no-windows, windows or apple)" >&2; exit 2 ;;
 esac
 
 missing=()
