@@ -13,7 +13,7 @@ The primary user is non-technical: they can download a file, double-click it, an
 ## Goals
 
 1. **Installers.** macOS: universal `.app` in a `.dmg`, signed and notarized, macOS 13+. Windows: per-user NSIS `.exe` (no admin prompt), signed with Azure Artifact Signing, x64 and ARM64, Windows 10 21H2+. Linux: terminal one-liner, x86_64 and aarch64, glibc 2.31+. Signing identity: individual, Terrac Skiens.
-2. **Release pipeline.** A `vX.Y.Z` tag builds, signs, and publishes every installer to GitHub Releases. The release job refuses to publish anything unsigned. Every push builds unsigned test installers as CI artifacts.
+2. **Release pipeline.** A `vX.Y.Z` tag builds and signs every installer and publishes them to GitHub Releases; the macOS signing and the publish step run in a private build workflow against the tagged commit. The release job refuses to publish anything unsigned. Every push builds unsigned test installers as CI artifacts.
 3. **Native setup.** Tauri v2 window on macOS and Windows; the same steps as a terminal flow on Linux. Both are front ends over one setup state machine in the core. Steps:
    - Account type: link my account (default), or give the agent its own number.
    - Linking: QR code that refreshes itself until scanned; a readable device name on the phone, e.g. "Claude (Terrac's MacBook)".
@@ -74,10 +74,10 @@ The primary user is non-technical: they can download a file, double-click it, an
 
 ## Prerequisites (owner, not code)
 
-- Apple Developer Program, individual: Developer ID Application certificate and a notarization API key. Done; macOS releases build on the homelab's self-hosted Mac (mini-tv).
+- Apple Developer Program, individual: Developer ID Application certificate and a notarization API key. Done; the macOS app is signed and notarized by a private build workflow that checks this repo out at the tagged commit, so no signing machine is reachable from this public repo.
 - Azure Artifact Signing account and certificate profile, verified as an individual. Done; v0.1.1 was the first release with signed Windows installers.
 - One or two spare phone numbers, registered once on Signal's staging servers.
-- CI secrets set from those (`gh secret set`). Done for signing, in the `release` environment (docs/signing-setup.md); the staging numbers are still open.
+- CI secrets set from those (`gh secret set`). Done for signing: the Windows inputs in this repo's `release` environment, the Apple and updater inputs in the private build workflow's (docs/signing-setup.md); the staging numbers are still open.
 
 ## Delivery order
 

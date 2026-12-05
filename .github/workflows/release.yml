@@ -1,14 +1,20 @@
 name: release
 
-# A v* tag builds, signs and notarizes every installer and publishes them as a
-# GitHub release once every job passes (PRD goal 2); v0.0.0-signing-test stays a
-# draft. Everything else never signs or publishes: a pull request
-# that touches the release path, or a manual `dry-run`, proves the whole pipeline
-# unsigned; a manual `check-secrets` runs only the signing-input gate.
+# A v* tag builds the Linux tarballs and builds and signs the Windows
+# installers, and leaves them as run artifacts with a release-meta artifact.
+# The macOS app is signed and notarized, and the release (updater manifest,
+# SHA256SUMS, publishing) is assembled, by a private build workflow that checks
+# this repo out read-only at the tagged commit and pulls those artifacts; this
+# repo holds no Apple or updater signing input (PRD goal 2). Everything else
+# never signs: a pull request that touches the release path, or a manual
+# `dry-run`, proves the whole pipeline unsigned, macOS and the manifest
+# included; a manual `check-secrets` runs only the Windows signing-input gate.
 #
 # NOTE: "signed" means `github.event_name == 'push'`, which the trigger limits to
 # v* tags. Signing secrets are referenced only in jobs bound to the `release`
-# environment, and every publishing path waits on the preflight secrets check.
+# environment. The artifact names below (dist-linux-*, dist-windows-*,
+# release-meta) are what the private workflow downloads; renaming one breaks
+# the release.
 
 on:
   push:
@@ -21,7 +27,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: dry-run builds everything unsigned; check-secrets runs only the release gate
+        description: dry-run builds everything unsigned; check-secrets runs only the Windows signing gate
         type: choice
         options: [dry-run, check-secrets]
         default: dry-run
@@ -42,10 +48,9 @@ env:
   CARGO_HTTP_TIMEOUT: 60
   CARGO_HTTP_MULTIPLEXING: false
   CARGO_NET_GIT_FETCH_WITH_CLI: true
+  # NOTE: the private build workflow reads this line to build the macOS app
+  # with the same CLI; keep it a single `npx --yes @tauri-apps/cli@X.Y.Z`.
   TAURI_CLI: npx --yes @tauri-apps/cli@2.12.4
-  # Builds, signs, notarizes and staples only the macOS app into a draft
-  # release, to prove the Apple half before every signing input exists.
-  SIGNING_TEST_TAG: v0.0.0-signing-test
 
 defaults:
   run:
@@ -57,56 +62,56 @@ jobs:
     environment: ${{ (github.event_name == 'push' || inputs.mode == 'check-secrets') && 'release' || '' }}
     outputs:
       version: ${{ steps.version.outputs.version }}
-      signing_test: ${{ github.ref_name == env.SIGNING_TEST_TAG }}
       # NOTE: WINDOWS_UNSIGNED=true on the release environment ships Windows
       # unsigned until Azure Artifact Signing works. It must be set on purpose;
       # missing Azure inputs alone still fail the release (PRD acceptance 11).
       windows_signed: ${{ github.event_name == 'push' && vars.WINDOWS_UNSIGNED != 'true' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Every signing input is present
-        if: github.event_name == 'push' || inputs.mode == 'check-secrets'
+      - name: Every Windows signing input is present
+        if: (github.event_name == 'push' && vars.WINDOWS_UNSIGNED != 'true') || inputs.mode == 'check-secrets'
         env:
-          # The signing test only signs the macOS app, so it needs only Apple's.
-          SCOPE: ${{ github.ref_name == env.SIGNING_TEST_TAG && 'apple' || vars.WINDOWS_UNSIGNED == 'true' && 'no-windows' || 'all' }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
           AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
           AZURE_CERT_PROFILE: ${{ vars.AZURE_CERT_PROFILE }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: scripts/check-release-secrets.sh "$SCOPE"
+        run: scripts/check-release-secrets.sh windows
       - id: version
         name: Tag matches the app and workspace versions
         run: |
           version=$(jq -r .version app/src-tauri/tauri.conf.json)
           workspace=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
           [[ "$version" == "$workspace" ]] || { echo "::error::tauri.conf.json is $version but Cargo.toml is $workspace"; exit 1; }
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "v$version" && "$GITHUB_REF_NAME" != "$SIGNING_TEST_TAG" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::tag $GITHUB_REF_NAME does not match app version $version"
             exit 1
           fi
           echo "version=$version" >>"$GITHUB_OUTPUT"
+      # What the private build workflow needs to know about this run: which
+      # version it built and whether the Windows installers are signed.
+      - name: Release metadata
+        if: github.event_name == 'push'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          WINDOWS_SIGNED: ${{ vars.WINDOWS_UNSIGNED != 'true' }}
+        run: |
+          mkdir meta
+          jq -n --arg version "$VERSION" --argjson windows_signed "$WINDOWS_SIGNED" \
+            '{version: $version, windows_signed: $windows_signed}' >meta/release-meta.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name == 'push'
+        with:
+          name: release-meta
+          path: meta/release-meta.json
+          if-no-files-found: error
 
+  # The unsigned macOS build that proves the app still bundles. A tag push
+  # skips it: the signed app comes from the private build workflow.
   macos:
     needs: preflight
-    if: inputs.mode != 'check-secrets'
-    # mini-tv, the homelab's Mac (homelab repo, macos_runner.yaml), takes tag
-    # pushes and dispatches of main; everything else stays on hosted Macs.
-    # NOTE: this expression is routing, not the security boundary. This repo is
-    # public, so a fork's pull request could edit it; mini-tv's job-started hook
-    # refuses any job outside this same set.
-    runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && fromJSON('["self-hosted", "macOS", "mini-tv"]') || 'macos-latest' }}
-    environment: ${{ github.event_name == 'push' && 'release' || '' }}
+    if: inputs.mode != 'check-secrets' && github.event_name != 'push'
+    runs-on: macos-latest
     env:
       VERSION: ${{ needs.preflight.outputs.version }}
       BUNDLE: target/universal-apple-darwin/release/bundle
@@ -124,52 +129,11 @@ jobs:
         run: |
           cargo build --release --locked -p signal-agent --target aarch64-apple-darwin --target x86_64-apple-darwin
           scripts/stage-agent-sidecar.sh universal-apple-darwin
-      - name: Signing keychain and notarization key
-        if: github.event_name == 'push'
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-        run: scripts/macos-signing-setup.sh
-      - name: Build, sign and notarize the app
-        if: github.event_name == 'push'
-        working-directory: app/src-tauri
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-        run: $TAURI_CLI build --ci --target universal-apple-darwin --bundles app,dmg
       - name: Build the app unsigned (dry run)
-        if: github.event_name != 'push'
         working-directory: app/src-tauri
         run: $TAURI_CLI build --ci --target universal-apple-darwin --bundles app,dmg
       - name: The app carries signal-agent and the login agent plist
         run: scripts/check-macos-bundle.sh "$BUNDLE/macos/MCP Relay for Signal.app"
-      - name: Sign, notarize and staple the dmg
-        if: github.event_name == 'push'
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-        run: |
-          dmg=$(echo "$BUNDLE"/dmg/*.dmg)
-          codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$dmg"
-          xcrun notarytool submit "$dmg" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait
-          xcrun stapler staple "$dmg"
-      - name: Gatekeeper accepts the app and dmg
-        if: github.event_name == 'push'
-        run: |
-          app=$(echo "$BUNDLE"/macos/*.app)
-          dmg=$(echo "$BUNDLE"/dmg/*.dmg)
-          codesign --verify --deep --strict --verbose=2 "$app"
-          codesign --verify --strict --verbose=2 "$app/Contents/MacOS/signal-agent"
-          spctl --assess --type execute --verbose=2 "$app"
-          xcrun stapler validate "$app"
-          xcrun stapler validate "$dmg"
-          spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
       - name: Package the dmg and updater payload
         run: |
           mkdir dist
@@ -180,15 +144,12 @@ jobs:
           name: dist-macos-universal
           path: dist/*
           if-no-files-found: error
-      - name: Remove the signing keychain
-        if: always() && github.event_name == 'push'
-        run: scripts/macos-signing-cleanup.sh
 
   # Built inside Ubuntu 20.04 so the binary links against glibc 2.31, the
   # oldest the PRD promises; a newer build host would silently raise the floor.
   linux:
     needs: preflight
-    if: inputs.mode != 'check-secrets' && needs.preflight.outputs.signing_test != 'true'
+    if: inputs.mode != 'check-secrets'
     strategy:
       fail-fast: false
       matrix:
@@ -239,7 +200,7 @@ jobs:
   # runners: the app exe is signed before NSIS packs it, then the installer.
   windows-build:
     needs: preflight
-    if: inputs.mode != 'check-secrets' && needs.preflight.outputs.signing_test != 'true'
+    if: inputs.mode != 'check-secrets'
     strategy:
       fail-fast: false
       matrix:
@@ -438,16 +399,16 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  # Dry runs only: proves the updater manifest and SHA256SUMS with a throwaway
+  # key. A tag push leaves its artifacts to the private build workflow, which
+  # signs the manifest with the real key and publishes.
   assemble:
-    needs: [preflight, macos, linux, windows-bundle, windows-sign-installer]
+    needs: [preflight, macos, linux, windows-bundle]
     if: >-
-      !cancelled() && needs.macos.result == 'success' && needs.linux.result == 'success' &&
-      needs.windows-bundle.result == 'success' &&
-      (needs.windows-sign-installer.result == 'success' || needs.preflight.outputs.windows_signed != 'true')
+      !cancelled() && github.event_name != 'push' &&
+      needs.macos.result == 'success' && needs.linux.result == 'success' &&
+      needs.windows-bundle.result == 'success'
     runs-on: ubuntu-latest
-    environment: ${{ github.event_name == 'push' && 'release' || '' }}
-    permissions:
-      contents: write
     env:
       VERSION: ${{ needs.preflight.outputs.version }}
       BASE_URL: https://github.com/${{ github.repository }}/releases/download/v${{ needs.preflight.outputs.version }}
@@ -462,14 +423,7 @@ jobs:
           path: dist
           merge-multiple: true
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
-      - name: Updater signatures, latest.json and SHA256SUMS
-        if: github.event_name == 'push'
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: scripts/release-manifest.sh dist "$VERSION" "$BASE_URL"
       - name: Updater signatures with a throwaway key, latest.json and SHA256SUMS (dry run)
-        if: github.event_name != 'push'
         run: |
           $TAURI_CLI signer generate --ci --password "" --write-keys "$RUNNER_TEMP/throwaway.key"
           TAURI_SIGNING_PRIVATE_KEY_PATH="$RUNNER_TEMP/throwaway.key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" \
@@ -477,60 +431,6 @@ jobs:
             scripts/release-manifest.sh dist "$VERSION" "$BASE_URL"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-${{ github.event_name == 'push' && github.ref_name || 'dry-run' }}
+          name: release-dry-run
           path: dist/*
           if-no-files-found: error
-      # Publishing is the last step, so it happens only after every platform
-      # built, signed and passed its checks. It's live at once: installed
-      # copies read releases/latest/download/latest.json.
-      - name: Publish the release
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          WINDOWS_SIGNED: ${{ needs.preflight.outputs.windows_signed }}
-        run: |
-          notes=""
-          if [[ "$WINDOWS_SIGNED" != true ]]; then
-            notes="The Windows installers in this release are not code-signed yet, so Windows SmartScreen shows \"Windows protected your PC\". Choose More info, then Run anyway. The macOS app is signed and notarized."
-          fi
-          # NOTE: a published release's files are never replaced; people may
-          # already have them. A leftover draft (an earlier failed run, or a
-          # release made before auto-publish) is refreshed and published.
-          is_draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null || echo none)"
-          case "$is_draft" in
-            none)
-              gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
-                --title "MCP Relay for Signal $VERSION" --notes "$notes" --generate-notes ;;
-            true)
-              gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-              gh release edit "$GITHUB_REF_NAME" --draft=false ;;
-            *)
-              echo "::error::$GITHUB_REF_NAME is already published; refusing to replace its files. Tag a new version."
-              exit 1 ;;
-          esac
-
-  signing-test:
-    needs: [preflight, macos]
-    if: needs.preflight.outputs.signing_test == 'true'
-    runs-on: ubuntu-latest
-    environment: release
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: dist-macos-universal
-          path: dist
-      - name: Attach the signed macOS app to a draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          if [[ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null)" == true ]]; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag \
-              --title "Signing test (not a release)" \
-              --notes "The macOS app, signed with Developer ID, notarized and stapled on the homelab runner. Never publish this draft."
-          fi

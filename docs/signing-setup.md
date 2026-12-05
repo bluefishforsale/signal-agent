@@ -15,7 +15,7 @@ You end up with a Developer ID Application certificate (which signs the app) and
 5. **Note the identity string and team ID.** Running `security find-identity -v -p codesigning` prints the exact identity string, `Developer ID Application: Terrac Skiens (XXXXXXXXXX)`. The ten characters in parentheses are your Team ID, which is also on the Membership page of your account.
 6. **Create the notarization API key.** In [App Store Connect](https://appstoreconnect.apple.com/), go to Users and Access > Integrations > App Store Connect API, click +, name it `signal-agent-notarize`, and give it **Developer** access. Copy the **Issuer ID** shown above the keys table and the key's **Key ID**. Then download the `.p8` private key file. Apple lets you download it exactly once, and the download link only appears after a page reload, so save it somewhere safe immediately.
 
-What you hand over from Apple:
+What you hand over from Apple. These go to the private build workflow that signs the macOS app, not to this public repo:
 
 | Secret | What it is |
 |---|---|
@@ -58,7 +58,7 @@ Two constraints the pipeline is built around. The signing action runs only on Wi
 
 ## Tauri updater key
 
-The in-app updater installs a release only if its payload carries a signature from this key, on top of the Apple and Microsoft signatures (PRD goal 10). The private half signs releases in CI; the public half ships inside the app. GitHub secrets can't be read back, so keep a copy of the private key in the usual secret store too: if it's lost, every installed copy can only be updated by downloading a new installer by hand.
+The in-app updater installs a release only if its payload carries a signature from this key, on top of the Apple and Microsoft signatures (PRD goal 10). The private half signs releases in the private build workflow; the public half ships inside the app. GitHub secrets can't be read back, so keep a copy of the private key in the usual secret store too: if it's lost, every installed copy can only be updated by downloading a new installer by hand.
 
 1. **Generate the key pair** on your Mac, with a strong password when asked:
    `npx --yes @tauri-apps/cli@2.12.4 signer generate -w ~/.tauri/signal-agent-updater.key`
@@ -78,8 +78,9 @@ Every release then signs the macOS `.app.tar.gz` and both Windows installers wit
 You don't need to do these; the agent handles them once the values above exist:
 
 - `KEYCHAIN_PASSWORD`, a random value for the temporary keychain CI creates on the macOS runner.
-- The `release` GitHub environment, limited to `v*` tags, holding all of the above as environment secrets, so ordinary pushes and pull requests never see them.
+- This repo's `release` GitHub environment, limited to `v*` tags, holding the Azure inputs, so ordinary pushes and pull requests never see them.
+- The private build workflow's `release` environment, holding the Apple and updater inputs, plus a fine-grained token limited to this repo (Contents write, Actions read) so it can read the tag run's artifacts and publish the release here.
 
 ## Hand-off
 
-Put the values in the usual secret store, not in chat, and say which entries hold them. The agent sets them with `gh secret set --env release` and `gh variable set`, then confirms by pushing a `v0.0.0-signing-test` tag, which builds, signs, notarizes and staples the macOS app on mini-tv into a draft release, so nothing public changes. That tag needs only the Apple inputs; a real `v*` release fails on purpose until all of them exist (PRD acceptance 11).
+Put the values in the usual secret store, not in chat, and say which entries hold them. The agent sets them with `gh secret set --env release` and `gh variable set`, the Azure ones here and the Apple and updater ones in the private build workflow. A release is then two steps. Push the `vX.Y.Z` tag here, which builds Linux and builds and signs Windows; once that run passes, dispatch the private build workflow with the tag and the commit it points at, which signs, notarizes and staples the macOS app, writes the updater manifest and `SHA256SUMS`, and publishes the release on this repo. Its `signing-test` mode signs only the macOS app and publishes nothing, so it proves the Apple inputs without changing anything public. A real release fails on purpose until every input exists (PRD acceptance 11).
