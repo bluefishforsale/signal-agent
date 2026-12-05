@@ -48,8 +48,8 @@ env:
   CARGO_HTTP_TIMEOUT: 60
   CARGO_HTTP_MULTIPLEXING: false
   CARGO_NET_GIT_FETCH_WITH_CLI: true
-  # NOTE: the private build workflow reads this line to build the macOS app
-  # with the same CLI; keep it a single `npx --yes @tauri-apps/cli@X.Y.Z`.
+  # NOTE: the private build workflow pins its own copy of this version and
+  # refuses to run when this exact line names a different one.
   TAURI_CLI: npx --yes @tauri-apps/cli@2.12.4
 
 defaults:
@@ -88,23 +88,6 @@ jobs:
             exit 1
           fi
           echo "version=$version" >>"$GITHUB_OUTPUT"
-      # What the private build workflow needs to know about this run: which
-      # version it built and whether the Windows installers are signed.
-      - name: Release metadata
-        if: github.event_name == 'push'
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          WINDOWS_SIGNED: ${{ vars.WINDOWS_UNSIGNED != 'true' }}
-        run: |
-          mkdir meta
-          jq -n --arg version "$VERSION" --argjson windows_signed "$WINDOWS_SIGNED" \
-            '{version: $version, windows_signed: $windows_signed}' >meta/release-meta.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: github.event_name == 'push'
-        with:
-          name: release-meta
-          path: meta/release-meta.json
-          if-no-files-found: error
 
   # The unsigned macOS build that proves the app still bundles. A tag push
   # skips it: the signed app comes from the private build workflow.
@@ -433,4 +416,31 @@ jobs:
         with:
           name: release-dry-run
           path: dist/*
+          if-no-files-found: error
+
+  # The last job of a tag push, so release-meta exists only when every Linux
+  # and Windows job it depends on passed. windows_signed comes from whether the
+  # installer signing job actually succeeded, not from the setting that asked
+  # for it. The private build workflow also requires this whole run to pass.
+  handoff:
+    needs: [preflight, linux, windows-bundle, windows-sign-installer]
+    if: >-
+      !cancelled() && github.event_name == 'push' &&
+      needs.linux.result == 'success' && needs.windows-bundle.result == 'success' &&
+      (needs.windows-sign-installer.result == 'success' || needs.preflight.outputs.windows_signed != 'true')
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      WINDOWS_SIGNED: ${{ needs.windows-sign-installer.result == 'success' }}
+    steps:
+      - name: Release metadata
+        run: |
+          mkdir meta
+          jq -n --arg version "$VERSION" --argjson windows_signed "$WINDOWS_SIGNED" \
+            '{version: $version, windows_signed: $windows_signed}' >meta/release-meta.json
+          cat meta/release-meta.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-meta
+          path: meta/release-meta.json
           if-no-files-found: error
